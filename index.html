@@ -154,6 +154,8 @@
       }
 
       const IS_MOBILE_DEVICE = detectMobileDevice();
+      const IS_IOS_DEVICE = /iPhone|iPad|iPod/i.test(navigator.userAgent || "") ||
+        (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 
       const CURSOR_IDLE_MS = 2000;
       let cursorIdleTimer = null;
@@ -1481,6 +1483,10 @@
       let cfVel = 0;
       let cfTwist = 0;
       let cfTwistVel = 0;
+      let cfTiltAngle = 0;
+      let cfTiltVel = 0;
+      let targetTiltAngle = 0;
+      let cfTiltScale = 1.0;
       let cfShiftX = 0;
       let cfShiftY = 0;
       let cfShiftVx = 0;
@@ -1494,11 +1500,18 @@
       let orientPermissionDenied = false;
       let motionListenersAttached = false;
       let orientListenersAttached = false;
+      let screenOrientAttached = false;
       let hasGyroRate = false;
       let hasGravInit = false;
       let gravX = 0;
       let gravY = 0;
       let gravZ = 0;
+      let hasTiltGravInit = false;
+      let tiltGravX = 0;
+      let tiltGravY = 0;
+      let tiltGravZ = 0;
+      let lastGravTiltAngle = null;
+      let lastScreenAngle = 0;
       let lastMotionTime = 0;
       let lastOrientTime = 0;
       let prevOrientAlpha = null;
@@ -1510,6 +1523,34 @@
         while (d > 180) d -= 360;
         while (d < -180) d += 360;
         return d;
+      }
+
+      function shortestRadDelta(next, prev) {
+        let d = next - prev;
+        while (d > Math.PI) d -= TAU;
+        while (d < -Math.PI) d += TAU;
+        return d;
+      }
+
+      function getScreenOrientationAngleRad() {
+        let deg = 0;
+        if (screen.orientation && typeof screen.orientation.angle === "number") {
+          deg = screen.orientation.angle;
+        } else if (typeof window.orientation === "number") {
+          deg = window.orientation;
+        }
+        return shortestRadDelta(deg * (Math.PI / 180), 0);
+      }
+
+      function syncScreenOrientationDelta() {
+        const nextScreenAngle = getScreenOrientationAngleRad();
+        const dScreen = shortestRadDelta(nextScreenAngle, lastScreenAngle);
+        if (Math.abs(dScreen) > 0.01) {
+          cfTiltAngle -= dScreen;
+          targetTiltAngle -= dScreen;
+          lastScreenAngle = nextScreenAngle;
+        }
+        return nextScreenAngle;
       }
 
       function applyCentrifugalImpulse(strength, spinSign, shiftDirX, shiftDirY, dtFactor) {
@@ -1569,27 +1610,76 @@
         let linearAccel = 0;
         const acc = e.acceleration;
         const accG = e.accelerationIncludingGravity;
+        if (accG && accG.x !== null && accG.y !== null && accG.z !== null) {
+          const rawGx = IS_IOS_DEVICE ? -accG.x : accG.x;
+          const rawGy = IS_IOS_DEVICE ? -accG.y : accG.y;
+          const rawGz = IS_IOS_DEVICE ? -accG.z : accG.z;
+
+          if (!hasTiltGravInit) {
+            hasTiltGravInit = true;
+            tiltGravX = rawGx;
+            tiltGravY = rawGy;
+            tiltGravZ = rawGz;
+          } else {
+            const tiltAlpha = 0.24;
+            tiltGravX += (rawGx - tiltGravX) * tiltAlpha;
+            tiltGravY += (rawGy - tiltGravY) * tiltAlpha;
+            tiltGravZ += (rawGz - tiltGravZ) * tiltAlpha;
+          }
+
+          const curScreenAngle = syncScreenOrientationDelta();
+          const planarMag = Math.hypot(tiltGravX, tiltGravY);
+          if (planarMag >= 2.2) {
+            const gravAngle = Math.atan2(tiltGravX, tiltGravY);
+            const desiredAngle = shortestRadDelta(gravAngle - curScreenAngle, 0);
+            targetTiltAngle += shortestRadDelta(desiredAngle, targetTiltAngle);
+
+            if (lastGravTiltAngle !== null) {
+              const gravDelta = shortestRadDelta(gravAngle, lastGravTiltAngle);
+              const gravOmega = Math.abs(gravDelta) / dtMotion;
+              if (spinSign === 0 && Math.abs(gravDelta) > 0.01) {
+                spinSign = gravDelta >= 0 ? 1 : -1;
+              }
+              if (gravOmega > 0.55) {
+                angularOmega = Math.max(angularOmega, gravOmega);
+              }
+            }
+            lastGravTiltAngle = gravAngle;
+
+            if (!isPointerDown) {
+              const zPitch = clamp(tiltGravZ / 9.8, -1, 1);
+              targetRotX = clamp(zPitch * 0.26, -0.36, 0.36);
+            }
+          }
+        }
+
         if (acc && acc.x !== null && acc.y !== null && acc.z !== null) {
-          linearAccel = Math.hypot(acc.x, acc.y, acc.z);
-          shiftDirX = -acc.x;
-          shiftDirY = acc.y;
-          if (spinSign === 0 && Math.abs(acc.x) > 0.35) {
-            spinSign = acc.x >= 0 ? 1 : -1;
+          const rawAx = IS_IOS_DEVICE ? -acc.x : acc.x;
+          const rawAy = IS_IOS_DEVICE ? -acc.y : acc.y;
+          const rawAz = IS_IOS_DEVICE ? -acc.z : acc.z;
+          linearAccel = Math.hypot(rawAx, rawAy, rawAz);
+          shiftDirX = -rawAx;
+          shiftDirY = rawAy;
+          if (spinSign === 0 && Math.abs(rawAx) > 0.35) {
+            spinSign = rawAx >= 0 ? 1 : -1;
           }
         } else if (accG && accG.x !== null && accG.y !== null && accG.z !== null) {
+          const rawGx = IS_IOS_DEVICE ? -accG.x : accG.x;
+          const rawGy = IS_IOS_DEVICE ? -accG.y : accG.y;
+          const rawGz = IS_IOS_DEVICE ? -accG.z : accG.z;
           if (!hasGravInit) {
             hasGravInit = true;
-            gravX = accG.x;
-            gravY = accG.y;
-            gravZ = accG.z;
+            gravX = rawGx;
+            gravY = rawGy;
+            gravZ = rawGz;
           } else {
             const alpha = 0.80;
-            gravX = alpha * gravX + (1 - alpha) * accG.x;
-            gravY = alpha * gravY + (1 - alpha) * accG.y;
-            gravZ = alpha * gravZ + (1 - alpha) * accG.z;
-            const lx = accG.x - gravX;
-            const ly = accG.y - gravY;
-            const lz = accG.z - gravZ;
+            gravX = alpha * gravX + (1 - alpha) * rawGx;
+            gravY = alpha * gravY + (1 - alpha) * rawGy;
+            gravZ = alpha * gravZ + (1 - alpha) * rawGz;
+            const lx = rawGx - gravX;
+            const ly = rawGy - gravY;
+            const lz = rawGz - gravZ;
             linearAccel = Math.hypot(lx, ly, lz);
             shiftDirX = -lx;
             shiftDirY = ly;
@@ -1611,13 +1701,26 @@
       }
 
       function handleDeviceOrientation(e) {
-        if (!IS_MOBILE_DEVICE || hasGyroRate) return;
+        if (!IS_MOBILE_DEVICE) return;
         if (e.alpha === null && e.beta === null && e.gamma === null) return;
 
         const nowO = performance.now();
         const a = e.alpha || 0;
         const b = e.beta || 0;
         const g = e.gamma || 0;
+
+        const curScreenAngle = syncScreenOrientationDelta();
+        const planarGrav = hasTiltGravInit ? Math.hypot(tiltGravX, tiltGravY) : 0;
+        if (planarGrav < 2.2) {
+          const degToRad = Math.PI / 180;
+          let desiredFlat = clamp(-g * degToRad, -Math.PI * 0.5, Math.PI * 0.5);
+          if (Math.abs(curScreenAngle) > 0.4) {
+            desiredFlat = clamp(-b * degToRad * (curScreenAngle > 0 ? 1 : -1), -Math.PI * 0.5, Math.PI * 0.5);
+          }
+          targetTiltAngle += shortestRadDelta(desiredFlat, targetTiltAngle);
+        }
+
+        if (hasGyroRate) return;
 
         if (prevOrientAlpha === null) {
           prevOrientAlpha = a;
@@ -1710,7 +1813,18 @@
         }
       }
 
+      function attachScreenOrientationListener() {
+        if (!IS_MOBILE_DEVICE || screenOrientAttached) return;
+        screenOrientAttached = true;
+        lastScreenAngle = getScreenOrientationAngleRad();
+        if (screen.orientation && typeof screen.orientation.addEventListener === "function") {
+          screen.orientation.addEventListener("change", syncScreenOrientationDelta);
+        }
+        window.addEventListener("orientationchange", syncScreenOrientationDelta);
+      }
+
       if (IS_MOBILE_DEVICE) {
+        attachScreenOrientationListener();
         if (!(typeof DeviceMotionEvent !== "undefined" && typeof DeviceMotionEvent.requestPermission === "function")) {
           attachMobileMotionListeners();
         }
@@ -1760,15 +1874,17 @@
         };
       }
 
-      function projectAndSort3D(curRotY, curRotX, curCfRadius, curCfTwist, curCfShiftX, curCfShiftY, tSec) {
+      function projectAndSort3D(curRotY, curRotX, curCfRadius, curCfTwist, curCfTiltAngle, curCfTiltScale, curCfShiftX, curCfShiftY, tSec) {
         const cosY = Math.cos(curRotY);
         const sinY = Math.sin(curRotY);
         const cosX = Math.cos(curRotX);
         const sinX = Math.sin(curRotX);
         const fov = 480.0;
+        const scaleFit = IS_MOBILE_DEVICE ? curCfTiltScale : 1.0;
         const hasCentrifugal = IS_MOBILE_DEVICE && (
           curCfRadius > 0.0002 ||
           Math.abs(curCfTwist) > 0.0002 ||
+          Math.abs(curCfTiltAngle) > 0.0002 ||
           Math.abs(curCfShiftX) > 0.02 ||
           Math.abs(curCfShiftY) > 0.02
         );
@@ -1786,17 +1902,17 @@
           if (hasCentrifugal) {
             const waveDisp = curCfRadius * 5.2 * Math.sin(tSec * p.swirlSpeed + p.swirlPhase);
             const disp = (radialSpan + waveDisp) * p.cfWeight;
-            lx += p.cfDirX * disp + curCfShiftX * (0.25 + 0.75 * p.cfWeight);
-            ly += p.cfDirY * disp + curCfShiftY * (0.25 + 0.75 * p.cfWeight);
+            lx += p.cfDirX * disp;
+            ly += p.cfDirY * disp;
             lz += p.cfDirZ * (disp * 0.72);
 
-            const tw = curCfTwist * (0.28 + 0.92 * p.cfWeight);
+            const tw = curCfTiltAngle + curCfTwist * (0.28 + 0.92 * p.cfWeight);
             const cosT = Math.cos(tw);
             const sinT = Math.sin(tw);
             const rx = lx * cosT - ly * sinT;
             const ry = lx * sinT + ly * cosT;
-            lx = rx;
-            ly = ry;
+            lx = rx + curCfShiftX * (0.25 + 0.75 * p.cfWeight);
+            ly = ry + curCfShiftY * (0.25 + 0.75 * p.cfWeight);
           }
 
           const x1 = lx * cosY + lz * sinY;
@@ -1804,11 +1920,11 @@
           const y2 = ly * cosX - z1 * sinX;
           const z2 = ly * sinX + z1 * cosX;
 
-          const persp = fov / Math.max(140.0, fov - z2);
-          projX[i] = bouquetCenterX + x1 * persp * cellStep;
-          projY[i] = bouquetCenterY + y2 * persp * cellStep;
+          const pScale = (fov / Math.max(140.0, fov - z2)) * scaleFit;
+          projX[i] = bouquetCenterX + x1 * pScale * cellStep;
+          projY[i] = bouquetCenterY + y2 * pScale * cellStep;
           projZ[i] = z2;
-          projScale[i] = persp;
+          projScale[i] = pScale;
 
           const bin = clamp(Math.floor((z2 + 170.0) * (511.0 / 340.0)), 0, 511);
           sortBins[i] = bin;
@@ -1830,7 +1946,7 @@
         let kly = bouquetData.knotLy;
         let klz = bouquetData.knotLz;
         if (hasCentrifugal) {
-          const kTw = curCfTwist * 0.25;
+          const kTw = curCfTiltAngle + curCfTwist * 0.25;
           const cosKT = Math.cos(kTw);
           const sinKT = Math.sin(kTw);
           const krx = klx * cosKT - kly * sinKT;
@@ -1843,7 +1959,7 @@
         const kz1 = -klx * sinY + klz * cosY;
         const ky2 = kly * cosX - kz1 * sinX;
         const kz2 = kly * sinX + kz1 * cosX;
-        knotPersp = fov / Math.max(140.0, fov - kz2);
+        knotPersp = (fov / Math.max(140.0, fov - kz2)) * scaleFit;
         knotScreenX = bouquetCenterX + kx1 * knotPersp * cellStep;
         knotScreenY = bouquetCenterY + ky2 * knotPersp * cellStep;
       }
@@ -2003,9 +2119,11 @@
         const cosX = Math.cos(rotX);
         const sinX = Math.sin(rotX);
         const fov = 480.0;
+        const scaleFit = IS_MOBILE_DEVICE ? cfTiltScale : 1.0;
         const hasCentrifugal = IS_MOBILE_DEVICE && (
           cfRadius > 0.0002 ||
           Math.abs(cfTwist) > 0.0002 ||
+          Math.abs(cfTiltAngle) > 0.0002 ||
           Math.abs(cfShiftX) > 0.02 ||
           Math.abs(cfShiftY) > 0.02
         );
@@ -2025,35 +2143,35 @@
 
           if (hasCentrifugal) {
             const disp = radialSpan * sp.cfWeight;
-            lx += sp.cfDirX * disp + cfShiftX * (0.25 + 0.75 * sp.cfWeight);
-            ly += sp.cfDirY * disp + cfShiftY * (0.25 + 0.75 * sp.cfWeight);
+            lx += sp.cfDirX * disp;
+            ly += sp.cfDirY * disp;
             lz += sp.cfDirZ * (disp * 0.72);
 
-            const tw = cfTwist * (0.28 + 0.92 * sp.cfWeight);
+            const tw = cfTiltAngle + cfTwist * (0.28 + 0.92 * sp.cfWeight);
             const cosT = Math.cos(tw);
             const sinT = Math.sin(tw);
             const rx = lx * cosT - ly * sinT;
             const ry = lx * sinT + ly * cosT;
-            lx = rx;
-            ly = ry;
+            lx = rx + cfShiftX * (0.25 + 0.75 * sp.cfWeight);
+            ly = ry + cfShiftY * (0.25 + 0.75 * sp.cfWeight);
           }
 
           const x1 = lx * cosY + lz * sinY;
           const z1 = -lx * sinY + lz * cosY;
           const y2 = ly * cosX - z1 * sinX;
           const z2 = ly * sinX + z1 * cosX;
-          const persp = fov / Math.max(140.0, fov - z2);
+          const pScale = (fov / Math.max(140.0, fov - z2)) * scaleFit;
 
-          const screenCx = bouquetCenterX + x1 * persp * cellStep;
-          const screenCy = bouquetCenterY + y2 * persp * cellStep;
+          const screenCx = bouquetCenterX + x1 * pScale * cellStep;
+          const screenCy = bouquetCenterY + y2 * pScale * cellStep;
 
           const arm = sp.reach * k * (0.45 + 0.55 * curLight);
           const armDenom = Math.pow(0.55 * Math.max(0.75, arm), 2);
           const bound = Math.ceil(1.6 * arm);
 
-          const tileSize = baseTileSize * persp;
+          const tileSize = baseTileSize * pScale;
           const halfTile = tileSize * 0.5;
-          const gridStep = persp * cellStep;
+          const gridStep = pScale * cellStep;
 
           for (let dy = -bound; dy <= bound; dy++) {
             const ady = Math.abs(dy);
@@ -2132,8 +2250,8 @@
         const trackingEm = 0.24 * (1 - tIn) + 0.065 + 0.12 * tOut;
 
         const kPersp = knotPersp;
-        const screenX = knotScreenX;
-        const screenY = knotScreenY + slideY;
+        const screenX = knotScreenX + (IS_MOBILE_DEVICE ? -Math.sin(cfTiltAngle) * slideY : 0);
+        const screenY = knotScreenY + (IS_MOBILE_DEVICE ? Math.cos(cfTiltAngle) * slideY : slideY);
 
         const hasLetterSpacing = "letterSpacing" in ctx;
         const maxHoldW = Math.min(viewW * 0.88, Math.max(230, bouquetBox.w * 1.12));
@@ -2168,7 +2286,7 @@
         const finalW = ctx.measureText(RIBBON_NAME_TEXT).width;
         const opticalOffsetX = hasLetterSpacing ? currentTrackingPx * 0.5 : 0;
         const foreshortenX = Math.max(0.76, Math.cos(rotY) * 0.30 + 0.70) * popScale;
-        const tiltAngle = Math.sin(rotY) * 0.06 + (IS_MOBILE_DEVICE ? cfTwist * 0.25 : 0);
+        const tiltAngle = Math.sin(rotY) * 0.06 + (IS_MOBILE_DEVICE ? (cfTiltAngle + cfTwist * 0.25) : 0);
 
         ctx.translate(screenX, screenY);
         ctx.rotate(tiltAngle);
@@ -2591,13 +2709,38 @@
           cfShiftVy = 0;
         }
 
+        if (IS_MOBILE_DEVICE) {
+          const tiltK = 92.0;
+          const tiltDamp = 14.5;
+          const tiltDiff = shortestRadDelta(targetTiltAngle, cfTiltAngle);
+          const tiltAccel = tiltK * tiltDiff - tiltDamp * cfTiltVel;
+          cfTiltVel = clamp(cfTiltVel + tiltAccel * dt, -14.0, 14.0);
+          cfTiltAngle += cfTiltVel * dt;
+          if (Math.abs(tiltDiff) < 0.0005 && Math.abs(cfTiltVel) < 0.002) {
+            cfTiltAngle = targetTiltAngle;
+            cfTiltVel = 0;
+          }
+          const absSin = Math.abs(Math.sin(cfTiltAngle));
+          const absCos = Math.abs(Math.cos(cfTiltAngle));
+          const rotW = bouquetBox.w * absCos + bouquetBox.h * absSin;
+          const rotH = bouquetBox.w * absSin + bouquetBox.h * absCos;
+          const upFit = Math.min(1, (viewW * 0.94) / Math.max(1, bouquetBox.w), (viewH * 0.94) / Math.max(1, bouquetBox.h));
+          const rotFit = Math.min(1, (viewW * 0.94) / Math.max(1, rotW), (viewH * 0.94) / Math.max(1, rotH));
+          cfTiltScale = upFit > 0 ? clamp(rotFit / upFit, 0.58, 1.0) : 1.0;
+        } else {
+          cfTiltAngle = 0;
+          cfTiltVel = 0;
+          targetTiltAngle = 0;
+          cfTiltScale = 1.0;
+        }
+
         const idleBreathY = Math.sin(tSec * 0.75) * 0.04;
         const idleBreathX = Math.cos(tSec * 0.6) * 0.02;
         const rotEase = 1 - Math.exp(-dt * 7.5);
         rotY += (targetRotY + idleBreathY - rotY) * rotEase;
         rotX += (targetRotX + idleBreathX - rotX) * rotEase;
 
-        projectAndSort3D(rotY, rotX, cfRadius, cfTwist, cfShiftX, cfShiftY, tSec);
+        projectAndSort3D(rotY, rotX, cfRadius, cfTwist, cfTiltAngle, cfTiltScale, cfShiftX, cfShiftY, tSec);
 
         const elapsed = (now - introStartTime) * 0.001;
         const rawProgress = clamp(elapsed / VORTEX_DURATION, 0, 1);
@@ -2675,16 +2818,26 @@
           const bloomShiftX = Math.sin(rotY) * 18 + (IS_MOBILE_DEVICE ? cfShiftX * cellStep * 0.55 : 0);
           const bloomShiftY = -Math.sin(rotX) * 14 + (IS_MOBILE_DEVICE ? cfShiftY * cellStep * 0.55 : 0);
           const bloomExpand = IS_MOBILE_DEVICE ? cfRadius * 0.24 : 0;
-          const bloomW = mosaicTotalW * (1 + bloomExpand);
-          const bloomH = mosaicTotalH * (1 + bloomExpand);
-          const bloomDrawX = mosaicOriginX + bloomShiftX - (bloomW - mosaicTotalW) * 0.5;
-          const bloomDrawY = mosaicOriginY + bloomShiftY - (bloomH - mosaicTotalH) * 0.5;
-          ctx.drawImage(bouquetData.bloomCanvas, bloomDrawX, bloomDrawY, bloomW, bloomH);
+          const bloomBaseScale = (1 + bloomExpand) * (IS_MOBILE_DEVICE ? cfTiltScale : 1.0);
+          ctx.save();
+          ctx.translate(bouquetCenterX + bloomShiftX, bouquetCenterY + bloomShiftY);
+          if (IS_MOBILE_DEVICE && (Math.abs(cfTiltAngle) > 0.0002 || Math.abs(cfTwist) > 0.0002)) {
+            ctx.rotate(cfTiltAngle + cfTwist * 0.22);
+          }
+          ctx.scale(bloomBaseScale, bloomBaseScale);
+          ctx.drawImage(
+            bouquetData.bloomCanvas,
+            mosaicOriginX - bouquetCenterX,
+            mosaicOriginY - bouquetCenterY,
+            mosaicTotalW,
+            mosaicTotalH
+          );
+          ctx.restore();
 
           if (IS_MOBILE_DEVICE && cfRadius > 0.04) {
             const ghostAlpha = clamp(cfRadius * 0.26, 0, 0.34);
-            const ghostAngles = [cfTwist * 0.42, -cfTwist * 0.24];
-            const ghostScales = [1.0 + cfRadius * 0.32, 1.0 + cfRadius * 0.16];
+            const ghostAngles = [cfTiltAngle + cfTwist * 0.42, cfTiltAngle - cfTwist * 0.24];
+            const ghostScales = [(1.0 + cfRadius * 0.32) * cfTiltScale, (1.0 + cfRadius * 0.16) * cfTiltScale];
             for (let gIdx = 0; gIdx < 2; gIdx++) {
               ctx.save();
               ctx.globalAlpha = ghostAlpha * (gIdx === 0 ? 1.0 : 0.65);
@@ -2829,7 +2982,8 @@
           for (let i = 0; i < orbitingNotes.length; i++) {
             const nt = orbitingNotes[i];
             nt.angle += nt.speed * (1 + cfAmbientBoost * 2.8) * dt;
-            const scalePop = (0.65 + 0.35 * easeOutQuint(ambientFade)) * (1 + cfAmbientBoost * 0.34);
+            const orbitFit = IS_MOBILE_DEVICE ? (0.65 + 0.35 * cfTiltScale) : 1.0;
+            const scalePop = (0.65 + 0.35 * easeOutQuint(ambientFade)) * (1 + cfAmbientBoost * 0.34) * orbitFit;
             const rx = Math.max(bouquetBox.w * nt.rxFactor, 120) * scalePop;
             const ry = Math.max(bouquetBox.h * nt.ryFactor, 150) * scalePop;
             const nx = cx + Math.cos(nt.angle) * rx;
